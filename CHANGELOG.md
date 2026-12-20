@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.0] - Unreleased
+
+### Added
+- Idle TV mode with photo layouts, a clock and date, and optional weather.
+- Live settings for slideshow playback, media scanning, display filters, and HUD appearance.
+- Additional orientation and aspect-ratio filters, sequential sort options, and a fade-to-black transition.
+
+### Fixed
+- Re-indexing removes excluded media from the library and skips removed entries during history navigation.
+- Unreadable image headers no longer block background dimension indexing. Replacing a file makes it eligible for inspection again.
+- The PyAV fallback renders video frames without NumPy.
+- Debian package versions match the application. The release workflow checks the built executables and includes the Debian package in the GitHub release. Bundled installers use the prebuilt binaries from the extracted archives.
+
 ## [1.0.0] - 2026-09-09
 
 ### Added

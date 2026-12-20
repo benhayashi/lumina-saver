@@ -116,5 +116,114 @@ class TestOrientationFiltering(unittest.TestCase):
             self.assertEqual(data["exif_portrait.jpg"], (600, 800))
             self.assertEqual(data["exif_landscape.jpg"], (800, 600))
 
+    def test_square_match_monitor_custom_ratio_and_stats(self):
+        # Add square photo, ultrawide photo, and mock video
+        sq_path = os.path.join(self.media_dir, "square.jpg")
+        Image.new("RGB", (500, 500), color="purple").save(sq_path)
+        uw_path = os.path.join(self.media_dir, "ultrawide.jpg")
+        Image.new("RGB", (2100, 900), color="cyan").save(uw_path)
+        vid_path = os.path.join(self.media_dir, "clip.mp4")
+        with open(vid_path, "wb") as f:
+            f.write(b"mock video")
+
+        self.indexer.scan_directories()
+        self.indexer.populate_unindexed_dimensions(batch_size=50)
+
+        # Stats check
+        stats = self.indexer.get_index_stats()
+        self.assertEqual(stats["total"], 7)
+        self.assertEqual(stats["images"], 6)
+        self.assertEqual(stats["videos"], 1)
+        self.assertEqual(stats["indexed"], 7)
+
+        # Square only
+        for _ in range(5):
+            media = self.indexer.get_next_media(orientation="square", images_only=True)
+            self.assertIsNotNone(media)
+            self.assertEqual(media["file_name"], "square.jpg")
+
+        # Match monitor: landscape monitor
+        media_land = self.indexer.get_next_media(
+            orientation="match_monitor",
+            monitor_width=1920,
+            monitor_height=1080,
+            images_only=True,
+        )
+        self.assertIsNotNone(media_land)
+        self.assertIn(media_land["file_name"], ["plain_landscape.jpg", "exif_landscape.jpg", "ultrawide.jpg"])
+
+        # Match monitor: portrait monitor
+        media_port = self.indexer.get_next_media(
+            orientation="match_monitor",
+            monitor_width=1080,
+            monitor_height=1920,
+            images_only=True,
+        )
+        self.assertIsNotNone(media_port)
+        self.assertIn(media_port["file_name"], ["plain_portrait.jpg", "exif_portrait.jpg"])
+
+        # Custom aspect ratio range (ultrawide >= 2.0)
+        uw_count = self.indexer.get_total_count(
+            orientation="custom_ratio",
+            min_aspect_ratio=2.0,
+            max_aspect_ratio=3.0,
+            images_only=True,
+        )
+        self.assertEqual(uw_count, 1)
+        media_uw = self.indexer.get_next_media(
+            orientation="custom_ratio",
+            min_aspect_ratio=2.0,
+            max_aspect_ratio=3.0,
+            images_only=True,
+        )
+        self.assertEqual(media_uw["file_name"], "ultrawide.jpg")
+
+        # Images only excludes video
+        img_total = self.indexer.get_total_count(images_only=True)
+        self.assertEqual(img_total, 6)
+
+    def test_scan_exclusions_and_hidden(self):
+        hidden_dir = os.path.join(self.media_dir, ".hidden_folder")
+        excl_dir = os.path.join(self.media_dir, "Archive")
+        os.makedirs(hidden_dir, exist_ok=True)
+        os.makedirs(excl_dir, exist_ok=True)
+        Image.new("RGB", (400, 300), color="gray").save(os.path.join(hidden_dir, "secret.jpg"))
+        Image.new("RGB", (400, 300), color="gray").save(os.path.join(self.media_dir, ".hidden.jpg"))
+        Image.new("RGB", (400, 300), color="gray").save(os.path.join(excl_dir, "old.jpg"))
+
+        total = self.indexer.scan_directories(ignore_hidden_files=False, ignore_hidden_folders=False)
+        self.assertEqual(total, 7)
+        self.indexer.get_next_media(display_order="sequential", sort_by="path")
+
+        total = self.indexer.scan_directories(
+            excluded_subfolders=["archive"],
+            ignore_hidden_files=True,
+            ignore_hidden_folders=True,
+        )
+        self.assertEqual(total, 4)
+        self.assertIsNone(self.indexer.get_previous_media())
+        self.assertEqual(self.indexer.scan_directories(ignore_hidden_files=False, include_subfolders=False), 5)
+
+    def test_failed_dimension_scan_advances_and_retries_changed_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            broken = os.path.join(directory, "broken.jpg")
+            valid = os.path.join(directory, "valid.jpg")
+            with open(broken, "wb") as file:
+                file.write(b"broken image")
+            indexer = MediaIndexer(os.path.join(directory, "media.db"), [directory], [".jpg"], [])
+            indexer.scan_directories()
+            Image.new("RGB", (12, 10)).save(valid)
+            indexer.scan_directories()
+
+            self.assertEqual(indexer.populate_unindexed_dimensions(batch_size=1), 1)
+            self.assertEqual(indexer.populate_unindexed_dimensions(batch_size=1), 1)
+            self.assertEqual(indexer.populate_unindexed_dimensions(batch_size=1), 0)
+            self.assertEqual(indexer.get_index_stats()["indexed"], 1)
+
+            Image.new("RGB", (8, 10)).save(broken)
+            indexer.scan_directories()
+            self.assertEqual(indexer.populate_unindexed_dimensions(batch_size=1), 1)
+            self.assertEqual(indexer.get_index_stats()["indexed"], 2)
+
 if __name__ == "__main__":
     unittest.main()

@@ -22,8 +22,12 @@ class TestConfigManager(unittest.TestCase):
         self.assertEqual(cfg.get("window_mode"), "fullscreen")
         self.assertEqual(cfg.get("image_duration"), 6.0)
         self.assertEqual(cfg.image_duration, 6.0)
-        self.assertEqual(cfg.transition_type, "kenburns")
+        self.assertEqual(cfg.transition_type, "fade_to_black")
         self.assertEqual(cfg.overlay_mode, "full")
+        self.assertEqual(cfg.get("hud_style"), "white_shadow")
+        self.assertEqual(cfg.get("ui_theme"), "dark")
+        self.assertEqual(cfg.get("image_fit_mode"), "contain")
+        self.assertFalse(cfg.get("idle_tv_mode"))
         self.assertTrue(len(cfg.media_directories) > 0)
 
     def test_save_and_reload(self):
@@ -37,6 +41,21 @@ class TestConfigManager(unittest.TestCase):
         self.assertEqual(cfg2.get("image_duration"), 12.5)
         self.assertEqual(cfg2.get("window_mode"), "windowed")
         self.assertEqual(cfg2.media_directories, ["/custom/photos"])
+
+    def test_update_many_atomic(self):
+        cfg = ConfigManager()
+        ok = cfg.update_many({
+            "ui_theme": "light",
+            "hud_style": "frosted_dark",
+            "idle_tv_mode": True,
+            "transition_duration_ms": 1800,
+        })
+        self.assertTrue(ok)
+        cfg2 = ConfigManager()
+        self.assertEqual(cfg2.get("ui_theme"), "light")
+        self.assertEqual(cfg2.get("hud_style"), "frosted_dark")
+        self.assertTrue(cfg2.get("idle_tv_mode"))
+        self.assertEqual(cfg2.get("transition_duration_ms"), 1800)
 
     def test_corrupt_config_fallback(self):
         config_file = Path(self.temp_dir.name) / ".lumina_saver" / "config.json"

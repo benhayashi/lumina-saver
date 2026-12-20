@@ -59,14 +59,10 @@ class PyAVVideoPlayer(QObject):
 
         try:
             frame = next(self.stream_generator)
-            # Convert AVFrame to RGB numpy array/bytes
             img_rgb = frame.to_rgb()
-            data = img_rgb.to_ndarray()
-            
-            h, w, c = data.shape
-            bytes_per_line = c * w
-            
-            qimg = QImage(data.data, w, h, bytes_per_line, QImage.Format_RGB888)
+            plane = img_rgb.planes[0]
+            pixels = bytes(plane)
+            qimg = QImage(pixels, img_rgb.width, img_rgb.height, plane.line_size, QImage.Format_RGB888)
             pixmap = QPixmap.fromImage(qimg)
             
             # Scale to fit label container

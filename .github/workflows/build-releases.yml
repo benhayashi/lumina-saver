@@ -39,6 +39,19 @@ jobs:
             lumina_saver/main.py
           Copy-Item -Path "dist\LuminaSaver.exe" -Destination "dist\LuminaSaver.scr" -Force
 
+      - name: Smoke test Windows executables
+        run: |
+          foreach ($executable in @("dist\LuminaSaver.exe", "dist\LuminaSaver.scr")) {
+            $startInfo = [System.Diagnostics.ProcessStartInfo]::new((Resolve-Path $executable).Path, "--version")
+            $startInfo.UseShellExecute = $false
+            $process = [System.Diagnostics.Process]::Start($startInfo)
+            if (-not $process.WaitForExit(30000)) {
+              $process.Kill($true)
+              throw "$executable timed out"
+            }
+            if ($process.ExitCode -ne 0) { throw "$executable exited with code $($process.ExitCode)" }
+          }
+
       - name: Create Windows ZIP Package
         run: |
           Compress-Archive -Path dist\LuminaSaver.exe, dist\LuminaSaver.scr, packaging\windows\install-screensaver.ps1, README.md, LICENSE -DestinationPath LuminaSaver-Windows-x64.zip
@@ -58,7 +71,7 @@ jobs:
       - name: Install system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libmpv-dev mpv libegl1 libgl1 libxkbcommon-x11-0
+          sudo apt-get install -y libmpv-dev mpv libegl1 libgl1 libxkbcommon-x11-0 libpulse0
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v3
@@ -85,22 +98,27 @@ jobs:
             --hidden-import "watchdog" \
             lumina_saver/main.py
           chmod +x dist/lumina-saver
+          ./dist/lumina-saver --version
 
       - name: Build Debian (.deb) Package
         run: |
           chmod +x packaging/linux/package-deb.sh
           ./packaging/linux/package-deb.sh
+          test "$(dpkg-deb -f dist/*.deb Version)" = "$(uv run python -c 'from lumina_saver import __version__; print(__version__)')"
 
       - name: Create Linux Tarball Package
         run: |
-          tar -czvf LuminaSaver-Linux-x64.tar.gz -C dist lumina-saver -C ../packaging/linux lumina-saver.desktop lumina-saver.xml install.sh -C ../ resources/icon.svg README.md LICENSE
+          tar -czvf dist/LuminaSaver-Linux-x64.tar.gz \
+            -C "$PWD/dist" lumina-saver \
+            -C "$PWD/packaging/linux" lumina-saver.desktop lumina-saver.xml install.sh \
+            -C "$PWD" resources/icon.svg README.md LICENSE
 
       - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: LuminaSaver-Linux-x64
           path: |
-            LuminaSaver-Linux-x64.tar.gz
+            dist/LuminaSaver-Linux-x64.tar.gz
             dist/*.deb
 
   release:
@@ -120,6 +138,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             LuminaSaver-Windows-x64.zip
             LuminaSaver-Linux-x64.tar.gz

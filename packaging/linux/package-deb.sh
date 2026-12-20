@@ -7,7 +7,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 cd "$PROJECT_ROOT"
 
-VERSION="1.0.0"
+VERSION="$(python3 -c 'from lumina_saver import __version__; print(__version__)')"
 PACKAGE_NAME="lumina-saver"
 ARCH="amd64"
 DEB_NAME="${PACKAGE_NAME}_${VERSION}_${ARCH}.deb"

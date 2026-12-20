@@ -10,11 +10,16 @@ echo "=========================================="
 echo " Installing LuminaSaver on Linux "
 echo "=========================================="
 
-BIN_SOURCE="$PROJECT_ROOT/dist/lumina-saver"
-
-if [ ! -f "$BIN_SOURCE" ]; then
-    echo "Compiled binary not found in dist/. Running build script..."
-    bash "$SCRIPT_DIR/build.sh"
+if [ -f "$SCRIPT_DIR/lumina-saver" ]; then
+    BIN_SOURCE="$SCRIPT_DIR/lumina-saver"
+    RESOURCE_DIR="$SCRIPT_DIR/resources"
+else
+    BIN_SOURCE="$PROJECT_ROOT/dist/lumina-saver"
+    RESOURCE_DIR="$PROJECT_ROOT/resources"
+    if [ ! -f "$BIN_SOURCE" ]; then
+        echo "Compiled binary not found in dist/. Running build script..."
+        bash "$SCRIPT_DIR/build.sh"
+    fi
 fi
 
 # Target directories (user-level, no root required)
@@ -32,7 +37,7 @@ chmod +x "$BIN_DIR/lumina-saver"
 
 # 2. Install icon
 echo "[2/4] Installing application icon to $ICON_DIR..."
-cp "$PROJECT_ROOT/resources/icon.svg" "$ICON_DIR/lumina-saver.svg"
+cp "$RESOURCE_DIR/icon.svg" "$ICON_DIR/lumina-saver.svg"
 
 # 3. Install desktop launcher
 echo "[3/4] Installing desktop entry to $APP_DIR..."

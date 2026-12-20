@@ -1,9 +1,21 @@
 # Project Notes & Engineering Handover: LuminaSaver
 
 **Project Name**: LuminaSaver  
-**Version**: 1.0.0  
+**Version**: 2.0.0 (unreleased)
+
 **License**: GNU General Public License v3.0 (GPL-3.0)  
 **Primary Language**: Python 3.10+ (PySide6 / Qt6, Pillow, libmpv, PyAV)  
+
+---
+
+## 2.0.0 Review Notes
+
+- GitHub's `main` was at `31811d7` when the review began, with passing CI. The latest release was `v1.0.0`. The local 2.0.0 work adds Idle TV, live settings, new HUD styles, and additional slideshow controls.
+- A successful scan reconciles the SQLite index with its scan settings. If a path cannot be read because of a filesystem error, its cached rows are retained. Interrupted scans skip stale-row deletion. History navigation consults the index before returning a photo.
+- The index tracks failed dimension probes separately from unknown dimensions. An unreadable image no longer holds up the queue. A changed file size or modification time clears its cached dimensions and makes it eligible for a new probe.
+- The PyAV fallback passes packed RGB data and the source row stride directly to Qt. It uses no NumPy dependency.
+- The Debian builder reads the application version from `lumina_saver/__init__.py`. The release workflow smoke-tests the Windows `.exe` and `.scr` and the Linux executable, checks the Debian version, and publishes the Windows ZIP, Linux tarball, and `.deb` together. The bundled installers look for the prebuilt executables beside the script. Native Windows screensaver operation and multi-monitor behavior still require platform testing.
+- Local verification passed all 44 tests on Linux with Qt offscreen. The scanner exited after encountering an unreadable image, the executable ran from the extracted Linux tarball, and the Debian package reported version `2.0.0`.
 
 ---
 

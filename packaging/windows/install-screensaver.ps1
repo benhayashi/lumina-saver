@@ -5,7 +5,11 @@ $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $projectRoot = Split-Path -Parent (Split-Path -Parent $scriptDir)
-$scrSource = Join-Path $projectRoot "dist\LuminaSaver.scr"
+$scrSource = Join-Path $scriptDir "LuminaSaver.scr"
+
+if (-not (Test-Path -LiteralPath $scrSource -PathType Leaf)) {
+    $scrSource = Join-Path $projectRoot "dist\LuminaSaver.scr"
+}
 
 if (-not (Test-Path $scrSource)) {
     Write-Host "LuminaSaver.scr not found in dist/. Attempting build..." -ForegroundColor Yellow

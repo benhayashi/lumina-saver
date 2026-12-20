@@ -1,35 +1,58 @@
 import os
-import sys
+import random
 import subprocess
+import sys
 import time
-from typing import Dict, Any, Optional
-from PySide6.QtWidgets import QMainWindow, QWidget, QLabel, QStackedLayout, QVBoxLayout
-from PySide6.QtCore import Qt, QTimer, QPoint, QEvent, QUrl
-from PySide6.QtGui import QPixmap, QKeySequence, QColor, QPalette
-from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+from datetime import datetime
+from typing import Any, Dict, Optional
+
+from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtWidgets import QDialog, QLabel, QMainWindow, QStackedLayout, QWidget
 
 from lumina_saver.config import ConfigManager
+from lumina_saver.exif_reader import ExifReader
+from lumina_saver.ff_player import PyAVVideoPlayer
+from lumina_saver.idle_tv import (
+    HIDDEN_PANEL_STATE,
+    IdleTvBackdropComposer,
+    IdleTvLayoutPlanner,
+    IdleTvWeatherService,
+    WeatherFetchWorker,
+    build_idle_tv_panel_state,
+)
 from lumina_saver.indexer import MediaIndexer
 from lumina_saver.media_loader import MediaLoader
-from lumina_saver.exif_reader import ExifReader
+from lumina_saver.transitions import FadeCurtainWidget, TransitionManager
 from lumina_saver.ui_overlay import UIOverlay
-from lumina_saver.transitions import TransitionManager
 
-from lumina_saver.ff_player import PyAVVideoPlayer
 
 class PlayerWindow(QMainWindow):
-    """Main media display window for photo & video slideshow with multi-monitor & windowed support."""
+    """Main media display window for photo & video slideshow with multi-monitor, HUD, & Idle TV support."""
 
-    def __init__(self, config: ConfigManager, indexer: MediaIndexer, is_screensaver: bool = False, target_screen=None, sleep_inhibitor=None):
+    def __init__(
+        self,
+        config: ConfigManager,
+        indexer: MediaIndexer,
+        is_screensaver: bool = False,
+        target_screen=None,
+        sleep_inhibitor=None,
+        weather_service: Optional[IdleTvWeatherService] = None,
+    ):
         super().__init__()
         self.config = config
         self.indexer = indexer
         self.is_screensaver = is_screensaver
         self.target_screen = target_screen
         self.sleep_inhibitor = sleep_inhibitor
+        self.weather_service = weather_service
 
         self.current_media: Optional[Dict[str, Any]] = None
+        self.current_raw_pixmap: Optional[QPixmap] = None
+        self.current_pil_image = None
+        self.current_layout = "contain"
         self.is_paused = False
         self.mouse_pos: Optional[QPoint] = None
         self.mpv_player = None
@@ -37,14 +60,20 @@ class PlayerWindow(QMainWindow):
         self.audio_output = None
         self.qvideo_widget = None
         self.multi_controller = None
+        self._last_nav_manual = False
+        self._pending_manual = False
+        self._weather_worker: Optional[WeatherFetchWorker] = None
+        self._idle_weather_timer: Optional[QTimer] = None
 
         self._init_window()
         self._init_video_player()
         self._init_timers()
+        self._sync_idle_tv_state()
 
     def _init_window(self):
         self.setWindowTitle("LuminaSaver Slideshow")
-        self.setStyleSheet("background-color: #000000;")
+        bg_color = str(self.config.get("background_color", "#000000") or "#000000")
+        self.setStyleSheet(f"background-color: {bg_color};")
 
         if self.target_screen:
             self.setScreen(self.target_screen)
@@ -58,12 +87,12 @@ class PlayerWindow(QMainWindow):
 
         # Layer 0 & Layer 1 Image Labels for Crossfading & FFmpeg frame display
         self.img_label1 = QLabel(self)
-        self.img_label1.setAlignment(Qt.AlignCenter)
-        self.img_label1.setStyleSheet("background-color: black;")
+        self.img_label1.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.img_label1.setStyleSheet(f"background-color: {bg_color};")
 
         self.img_label2 = QLabel(self)
-        self.img_label2.setAlignment(Qt.AlignCenter)
-        self.img_label2.setStyleSheet("background-color: black;")
+        self.img_label2.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.img_label2.setStyleSheet(f"background-color: {bg_color};")
         self.img_label2.hide()
 
         self.layout.addWidget(self.img_label1)
@@ -72,18 +101,23 @@ class PlayerWindow(QMainWindow):
 
         # Dedicated QVideoWidget for QtMultimedia (direct member of stacked layout)
         self.qvideo_widget = QVideoWidget(self)
-        self.qvideo_widget.setStyleSheet("background-color: black;")
+        self.qvideo_widget.setStyleSheet(f"background-color: {bg_color};")
         self.qvideo_widget.hide()
         self.layout.addWidget(self.qvideo_widget)
+
+        # Fade-to-Black Curtain child of central_widget:
+        # paints above media layers and always below self.overlay (child of QMainWindow)
+        self.fade_curtain = FadeCurtainWidget(self.central_widget, bg_color=bg_color)
+        self.fade_curtain.setGeometry(self.central_widget.rect())
 
         # HUD Overlay Widget
         self.overlay = UIOverlay(self)
         self.overlay.raise_()
-        self.overlay.apply_overlay_mode(show_progress_bar=self.config.get("show_progress_bar", True))
+        self.overlay.apply_config(self.config)
 
         win_mode = self.config.get("window_mode", "fullscreen")
         if self.is_screensaver or win_mode == "fullscreen":
-            self.setCursor(Qt.BlankCursor)
+            self.setCursor(Qt.CursorShape.BlankCursor)
             if self.target_screen:
                 geo = self.target_screen.geometry()
                 self.setGeometry(geo)
@@ -91,7 +125,7 @@ class PlayerWindow(QMainWindow):
             else:
                 self.showFullScreen()
         else:  # Windowed mode
-            self.setCursor(Qt.ArrowCursor)
+            self.setCursor(Qt.CursorShape.ArrowCursor)
             self.resize(1280, 720)
             if self.target_screen:
                 geo = self.target_screen.geometry()
@@ -127,7 +161,7 @@ class PlayerWindow(QMainWindow):
                     vo="gpu",
                     hwdec="auto",
                     keep_open="yes",
-                    idle="yes"
+                    idle="yes",
                 )
                 print("[Player] libmpv engine active with hardware decoding.")
                 return
@@ -157,61 +191,155 @@ class PlayerWindow(QMainWindow):
         self.progress_timer.setInterval(50)
         self.progress_timer.timeout.connect(self._update_progress_bar)
 
+        # 1-second Idle TV HUD tick (value-equality dirty check avoids redundant repaints)
+        self._idle_hud_timer = QTimer(self)
+        self._idle_hud_timer.setInterval(1000)
+        self._idle_hud_timer.timeout.connect(self._sync_idle_tv_state)
+
         self.slide_start_time = time.time()
         self.current_duration = self.config.image_duration
 
+    def _sync_idle_tv_state(self):
+        if self.config.get("idle_tv_mode", False):
+            weather = self.weather_service.latest if self.weather_service else None
+            state = build_idle_tv_panel_state(self.config, weather, datetime.now())
+            self.overlay.set_idle_tv_state(state)
+            if not self._idle_hud_timer.isActive():
+                self._idle_hud_timer.start()
+        else:
+            self.overlay.set_idle_tv_state(HIDDEN_PANEL_STATE)
+            self._idle_hud_timer.stop()
+
+    def _apply_background_color(self):
+        bg_color = str(self.config.get("background_color", "#000000") or "#000000")
+        self.setStyleSheet(f"background-color: {bg_color};")
+        self.img_label1.setStyleSheet(f"background-color: {bg_color};")
+        self.img_label2.setStyleSheet(f"background-color: {bg_color};")
+        self.qvideo_widget.setStyleSheet(f"background-color: {bg_color};")
+        self.fade_curtain.set_color(bg_color)
+
+    def _container_size(self):
+        size = self.central_widget.size()
+        if size.width() <= 0 or size.height() <= 0:
+            size = self.size()
+        return size
+
+    def _render_current_to_label(self, label: QLabel):
+        size = self._container_size()
+        cw, ch = size.width(), size.height()
+        if cw <= 0 or ch <= 0:
+            return
+
+        if self.current_pil_image is not None:
+            stretch = bool(self.config.get("stretch_small_images", False))
+            composed = IdleTvBackdropComposer.compose_for_layout(
+                self.current_pil_image,
+                cw,
+                ch,
+                self.current_layout,
+                stretch_small=stretch,
+            )
+            pm = MediaLoader.pil_to_pixmap(composed)
+            if pm is not None and not pm.isNull():
+                label.setPixmap(pm)
+                return
+
+        if self.current_raw_pixmap is not None and not self.current_raw_pixmap.isNull():
+            mode = (
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding
+                if self.current_layout == "cover"
+                else Qt.AspectRatioMode.KeepAspectRatio
+            )
+            scaled = self.current_raw_pixmap.scaled(size, mode, Qt.TransformationMode.SmoothTransformation)
+            label.setPixmap(scaled)
+
+    def _compute_image_duration(self) -> float:
+        if self.config.get("idle_tv_mode", False):
+            return max(1.0, float(self.config.get("idle_tv_interval_seconds", 120)))
+        min_d = max(1.0, float(self.config.get("image_duration", 6.0)))
+        if self.config.get("variable_duration", False):
+            max_d = max(min_d, float(self.config.get("image_duration_max", min_d)))
+            return random.uniform(min_d, max_d)
+        return min_d
+
+    def _filter_kwargs(self) -> Dict[str, Any]:
+        size = self._container_size()
+        idle_tv = bool(self.config.get("idle_tv_mode", False))
+        include_vids = bool(self.config.get("idle_tv_include_videos", False))
+        return {
+            "min_res": self.config.get("min_resolution", "none"),
+            "orientation": self.config.get("orientation_filter", "all"),
+            "min_aspect_ratio": float(self.config.get("min_aspect_ratio", 0.0)),
+            "max_aspect_ratio": float(self.config.get("max_aspect_ratio", 0.0)),
+            "monitor_width": size.width(),
+            "monitor_height": size.height(),
+            "images_only": idle_tv and not include_vids,
+        }
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "fade_curtain") and self.fade_curtain:
+            self.fade_curtain.setGeometry(self.central_widget.rect())
         if hasattr(self, "overlay") and self.overlay:
             self.overlay.setGeometry(self.rect())
-        
-        # Dynamically rescale active photo if window geometry changes
-        if hasattr(self, "current_raw_pixmap") and self.current_raw_pixmap and not self.current_raw_pixmap.isNull():
+
+        # Dynamically re-compose/rescale active photo if window geometry changes
+        if self.current_pil_image is not None or (
+            self.current_raw_pixmap is not None and not self.current_raw_pixmap.isNull()
+        ):
             active_label = self.img_label2 if self.active_label_idx == 1 else self.img_label1
-            size = self.central_widget.size()
-            if size.width() > 0 and size.height() > 0:
-                scaled_pixmap = self.current_raw_pixmap.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                active_label.setPixmap(scaled_pixmap)
+            self._render_current_to_label(active_label)
 
     def start(self):
         """Start media slideshow loop asynchronously after window geometry is fully settled."""
         QTimer.singleShot(100, self.next_media)
 
-    def next_media(self):
-        min_res = self.config.get("min_resolution", "none")
-        orient = self.config.get("orientation_filter", "all")
+    def next_media(self, manual: Optional[bool] = None):
+        if manual is None:
+            manual = self._pending_manual
+        self._pending_manual = False
+        self._last_nav_manual = bool(manual)
+
+        fk = self._filter_kwargs()
         order = self.config.get("display_order", "random")
         last_id = self.config.get("last_sequential_id", 0)
+        sort_by = self.config.get("sequential_sort_by", "path")
 
         media = self.indexer.get_next_media(
-            min_res=min_res,
-            orientation=orient,
             display_order=order,
-            last_id=last_id
+            last_id=last_id,
+            sort_by=sort_by,
+            **fk,
         )
         if media:
             if order == "sequential" and "id" in media:
                 self.config.set("last_sequential_id", media["id"])
             self.display_media(media)
 
-    def previous_media(self):
+    def previous_media(self, manual: Optional[bool] = None):
+        if manual is None:
+            manual = self._pending_manual
+        self._pending_manual = False
+        self._last_nav_manual = bool(manual)
+
         media = self.indexer.get_previous_media()
         if media:
             self.display_media(media)
 
     def skip_folder(self):
+        self._last_nav_manual = True
         current_folder = self.current_media.get("folder_path") if self.current_media else None
-        min_res = self.config.get("min_resolution", "none")
-        orient = self.config.get("orientation_filter", "all")
+        fk = self._filter_kwargs()
         order = self.config.get("display_order", "random")
         last_id = self.config.get("last_sequential_id", 0)
+        sort_by = self.config.get("sequential_sort_by", "path")
 
         media = self.indexer.get_next_media(
-            min_res=min_res,
-            orientation=orient,
             display_order=order,
             last_id=last_id,
-            skip_folder=current_folder
+            skip_folder=current_folder,
+            sort_by=sort_by,
+            **fk,
         )
         if media:
             self.display_media(media)
@@ -229,6 +357,56 @@ class PlayerWindow(QMainWindow):
         elif media_type == "video":
             self._display_video(file_path)
 
+    def _reject_current_media(self, reason: str, delay_ms: int = 0):
+        print(reason)
+        if self.indexer.history_stack and self.indexer.history_index >= 0:
+            self.indexer.history_stack.pop(self.indexer.history_index)
+            self.indexer.history_index -= 1
+        QTimer.singleShot(delay_ms, self.next_media)
+
+    def _passes_post_load_gates(self, file_path: str, w: int, h: int) -> bool:
+        fk = self._filter_kwargs()
+        orient = self.indexer._resolve_orientation(
+            fk["orientation"], fk["monitor_width"], fk["monitor_height"]
+        )
+        if orient == "landscape" and w <= h:
+            self._reject_current_media(
+                f"[Player] Discarding non-landscape image ({w}x{h}) in landscape-only mode: {file_path}"
+            )
+            return False
+        if orient == "portrait" and h <= w:
+            self._reject_current_media(
+                f"[Player] Discarding non-portrait image ({w}x{h}) in portrait-only mode: {file_path}"
+            )
+            return False
+        if orient == "square" and w != h:
+            self._reject_current_media(
+                f"[Player] Discarding non-square image ({w}x{h}) in square-only mode: {file_path}"
+            )
+            return False
+        if orient == "custom_ratio" and h > 0:
+            ar = w / h
+            min_ar = fk["min_aspect_ratio"]
+            max_ar = fk["max_aspect_ratio"]
+            if (min_ar > 0 and ar < min_ar) or (max_ar > 0 and ar > max_ar):
+                self._reject_current_media(
+                    f"[Player] Discarding image with aspect ratio {ar:.2f} outside [{min_ar}, {max_ar}]: {file_path}"
+                )
+                return False
+
+        min_res = fk["min_res"]
+        max_d = max(w, h)
+        if (
+            (min_res == "720p" and max_d < 1280)
+            or (min_res == "1080p" and max_d < 1920)
+            or (min_res == "4k" and max_d < 3840)
+        ):
+            self._reject_current_media(
+                f"[Player] Discarding low-resolution image ({w}x{h}) for min_res {min_res}: {file_path}"
+            )
+            return False
+        return True
+
     def _display_image(self, file_path: str):
         # Stop all video engines if playing
         if self.mpv_player:
@@ -244,17 +422,19 @@ class PlayerWindow(QMainWindow):
         if self.ff_player:
             self.ff_player.stop()
 
-        pixmap = MediaLoader.load_image_pixmap(file_path)
-        
-        if not pixmap:
-            print(f"[Player] Could not render image {file_path}. Skipping...")
-            if self.indexer.history_stack and self.indexer.history_index >= 0:
-                self.indexer.history_stack.pop(self.indexer.history_index)
-                self.indexer.history_index -= 1
-            QTimer.singleShot(50, self.next_media)
-            return
-
-        w, h = pixmap.width(), pixmap.height()
+        pil_img = MediaLoader.load_pil_image(file_path)
+        if pil_img is not None:
+            w, h = pil_img.width, pil_img.height
+            pixmap = None
+        else:
+            pixmap = MediaLoader.load_image_pixmap(file_path)
+            if not pixmap:
+                self._reject_current_media(
+                    f"[Player] Could not render image {file_path}. Skipping...",
+                    delay_ms=50,
+                )
+                return
+            w, h = pixmap.width(), pixmap.height()
 
         # Update SQLite with true rendered dimensions
         if self.current_media and self.current_media.get("id"):
@@ -263,84 +443,117 @@ class PlayerWindow(QMainWindow):
             self.current_media["width"] = w
             self.current_media["height"] = h
 
-        # Strict post-load orientation gate
-        orient = self.config.get("orientation_filter", "all")
-        if orient == "landscape" and h > w:
-            print(f"[Player] Discarding portrait image in landscape-only mode: {file_path} ({w}x{h})")
-            if self.indexer.history_stack and self.indexer.history_index >= 0:
-                self.indexer.history_stack.pop(self.indexer.history_index)
-                self.indexer.history_index -= 1
-            QTimer.singleShot(0, self.next_media)
-            return
-        elif orient == "portrait" and w >= h:
-            print(f"[Player] Discarding landscape image in portrait-only mode: {file_path} ({w}x{h})")
-            if self.indexer.history_stack and self.indexer.history_index >= 0:
-                self.indexer.history_stack.pop(self.indexer.history_index)
-                self.indexer.history_index -= 1
-            QTimer.singleShot(0, self.next_media)
+        # Strict post-load orientation, aspect ratio & resolution gates
+        if not self._passes_post_load_gates(file_path, w, h):
             return
 
-        # Strict post-load resolution gate
-        min_res = self.config.get("min_resolution", "none")
-        max_d = max(w, h)
-        if (min_res == "720p" and max_d < 1280) or \
-           (min_res == "1080p" and max_d < 1920) or \
-           (min_res == "4k" and max_d < 3840):
-            print(f"[Player] Discarding low-resolution image ({w}x{h}) for min_res {min_res}: {file_path}")
-            if self.indexer.history_stack and self.indexer.history_index >= 0:
-                self.indexer.history_stack.pop(self.indexer.history_index)
-                self.indexer.history_index -= 1
-            QTimer.singleShot(0, self.next_media)
-            return
+        is_first_photo = self.current_pil_image is None and self.current_raw_pixmap is None
 
-        is_first_photo = not hasattr(self, "current_raw_pixmap") or self.current_raw_pixmap is None
+        # Choose layout: Idle TV smart planner vs standard image_fit_mode
+        size = self._container_size()
+        idle_tv = bool(self.config.get("idle_tv_mode", False))
+        if idle_tv:
+            layout = IdleTvLayoutPlanner.plan(
+                self.config.get("idle_tv_fill_mode", "smart"),
+                w,
+                h,
+                size.width(),
+                size.height(),
+                is_video=False,
+            )
+        else:
+            fit_mode = str(self.config.get("image_fit_mode", "contain") or "contain").lower()
+            layout = "contain_with_backdrop" if fit_mode == "blur" else fit_mode
+
+        self.current_pil_image = pil_img
         self.current_raw_pixmap = pixmap
-        self.current_duration = self.config.image_duration
+        self.current_layout = layout
+        self.current_duration = self._compute_image_duration()
 
-        # Update overlay metadata
+        # Prepare metadata before swap
+        fk = self._filter_kwargs()
         meta = ExifReader.extract_metadata(file_path)
-        total_count = self.current_media.get("total_count") or self.indexer.get_total_count(min_res, orient)
+        total_count = self.current_media.get("total_count") or self.indexer.get_total_count(**fk)
         current_idx = self.current_media.get("display_index", self.indexer.history_index + 1)
-        self.overlay.update_metadata(meta, current_idx, total_count)
 
-        # Dual label crossfade
         target_idx = 1 if self.active_label_idx == 0 else 0
         current_label = self.img_label1 if self.active_label_idx == 0 else self.img_label2
         next_label = self.img_label2 if self.active_label_idx == 0 else self.img_label1
 
-        self.qvideo_widget.hide()
+        # Pre-render composed image before transition swap
+        self._render_current_to_label(next_label)
 
-        container_size = self.central_widget.size()
-        if container_size.width() <= 0 or container_size.height() <= 0:
-            container_size = self.size()
-
-        scaled_pixmap = pixmap.scaled(container_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        next_label.setPixmap(scaled_pixmap)
-
-        trans_type = self.config.get("transition_type", "kenburns")
-        trans_duration = int(float(self.config.get("transition_duration", 1.0)) * 1000)
-
-        if is_first_photo or trans_type == "none" or trans_duration <= 0:
+        def _commit_swap():
+            self.qvideo_widget.hide()
             current_label.hide()
             next_label.show()
             next_label.raise_()
+            self.overlay.update_metadata(meta, current_idx, total_count)
+            self._sync_idle_tv_state()
+            self.active_label_idx = target_idx
+
+        def _start_timers():
+            self.slide_start_time = time.time()
+            if not self.is_paused:
+                self.slide_timer.start(int(self.current_duration * 1000))
+                self.progress_timer.start()
+
+        trans_type = str(self.config.get("transition_type", "fade_to_black") or "fade_to_black").lower()
+        if idle_tv:
+            trans_duration_ms = int(self.config.get("idle_tv_fade_ms", 1800))
+            use_fade = True
         else:
-            TransitionManager.apply_crossfade(current_label, next_label, duration_ms=trans_duration)
+            trans_duration_ms = int(
+                self.config.get(
+                    "transition_duration_ms",
+                    int(float(self.config.get("transition_duration", 1.2)) * 1000),
+                )
+            )
+            use_fade = trans_type in ("fade_to_black", "fade")
 
-        self.active_label_idx = target_idx
+        skip_transition = (
+            is_first_photo
+            or trans_duration_ms <= 0
+            or (not idle_tv and trans_type == "none")
+            or (self._last_nav_manual and not bool(self.config.get("transition_on_manual_nav", False)))
+        )
 
-        self.slide_start_time = time.time()
-        if not self.is_paused:
-            self.slide_timer.start(int(self.current_duration * 1000))
-            self.progress_timer.start()
+        if skip_transition:
+            self.fade_curtain.cancel_transition()
+            self.fade_curtain.set_curtain_opacity(0.0)
+            _commit_swap()
+            _start_timers()
+        elif use_fade:
+            self.slide_timer.stop()
+            self.progress_timer.stop()
+            TransitionManager.apply_fade_to_black(
+                self.fade_curtain,
+                swap_callback=_commit_swap,
+                duration_ms=trans_duration_ms,
+                on_complete=_start_timers,
+            )
+        else:
+            self.fade_curtain.cancel_transition()
+            self.fade_curtain.set_curtain_opacity(0.0)
+            self.qvideo_widget.hide()
+            self.overlay.update_metadata(meta, current_idx, total_count)
+            self._sync_idle_tv_state()
+            TransitionManager.apply_crossfade(current_label, next_label, duration_ms=trans_duration_ms)
+            self.active_label_idx = target_idx
+            _start_timers()
 
     def _display_video(self, file_path: str):
         if self.ff_player:
             self.ff_player.stop()
 
+        self.fade_curtain.cancel_transition()
+        self.fade_curtain.set_curtain_opacity(0.0)
+
         # Hide image display labels
         self.img_label1.hide()
         self.img_label2.hide()
+        self.current_pil_image = None
+        self.current_raw_pixmap = None
 
         duration_mode = self.config.get("video_duration_mode", "full")
         if duration_mode == "photo_duration":
@@ -350,13 +563,12 @@ class PlayerWindow(QMainWindow):
         else:  # "full"
             self.current_duration = 3600.0  # Let video end naturally
 
-        # Update overlay metadata
-        min_res = self.config.get("min_resolution", "none")
-        orient = self.config.get("orientation_filter", "all")
+        fk = self._filter_kwargs()
         meta = ExifReader.extract_metadata(file_path)
-        total_count = self.current_media.get("total_count") or self.indexer.get_total_count(min_res, orient)
+        total_count = self.current_media.get("total_count") or self.indexer.get_total_count(**fk)
         current_idx = self.current_media.get("display_index", self.indexer.history_index + 1)
         self.overlay.update_metadata(meta, current_idx, total_count)
+        self._sync_idle_tv_state()
 
         self.slide_start_time = time.time()
         if not self.is_paused:
@@ -388,16 +600,18 @@ class PlayerWindow(QMainWindow):
             except Exception as e:
                 print(f"[Player] QMediaPlayer error playing {file_path}: {e}")
 
-        # PyAV FFmpeg Fallback
-        if self.ff_player:
-            self.qvideo_widget.hide()
-            self.img_label2.hide()
-            self.img_label1.show()
-            self.img_label1.raise_()
-            print(f"[Player] Falling back to FFmpeg PyAV player for {os.path.basename(file_path)}")
-            success = self.ff_player.load_and_play(file_path)
-            if not success:
-                self.next_media()
+        self._play_video_with_pyav(file_path)
+
+    def _play_video_with_pyav(self, file_path: str):
+        self.qvideo_widget.hide()
+        self.img_label2.hide()
+        self.img_label1.show()
+        self.img_label1.raise_()
+        print(f"[Player] Falling back to FFmpeg PyAV player for {os.path.basename(file_path)}")
+        if not self.ff_player.load_and_play(file_path):
+            self._reject_current_media(f"[Player] Could not play video {file_path}. Skipping...", delay_ms=500)
+        elif self.is_paused:
+            self.ff_player.pause()
 
     def _on_qt_duration_changed(self, duration_ms: int):
         if duration_ms > 0:
@@ -409,23 +623,18 @@ class PlayerWindow(QMainWindow):
                 self.slide_timer.start(int(self.current_duration * 1000))
 
     def _on_qt_media_status_changed(self, status):
-        from PySide6.QtMultimedia import QMediaPlayer
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             print("[Player] Video finished playing. Advancing to next media.")
             self.next_media()
 
     def _on_qt_media_error(self, error, error_string):
         print(f"[Player] QtMultimedia video error ({error}): {error_string}. Switching to FFmpeg engine.")
-        if self.current_media and self.ff_player:
-            self.layout.setCurrentWidget(self.img_label1)
-            self.ff_player.load_and_play(self.current_media["file_path"])
-        else:
-            QTimer.singleShot(500, self.next_media)
+        if self.current_media and self.current_media["media_type"] == "video" and not self.ff_player.is_playing:
+            self._play_video_with_pyav(self.current_media["file_path"])
 
     def _update_progress_bar(self):
         if self.is_paused or self.current_duration <= 0:
             return
-
         elapsed = time.time() - self.slide_start_time
         pct = min(100, int((elapsed / self.current_duration) * 100))
         self.overlay.progress_bar.setValue(pct)
@@ -449,10 +658,70 @@ class PlayerWindow(QMainWindow):
             self.progress_timer.start()
             if self.mpv_player:
                 self.mpv_player.pause = False
-            if self.qt_player:
+            if self.qt_player and not self.ff_player.is_playing:
                 self.qt_player.play()
             if self.ff_player:
                 self.ff_player.resume()
+
+    def toggle_display_order(self):
+        cur = self.config.get("display_order", "random")
+        nxt = "sequential" if cur == "random" else "random"
+        self.config.set("display_order", nxt)
+        label = "Order: Random (Shuffle)" if nxt == "random" else "Order: Sequential"
+        self.overlay.show_temporary_message(label)
+
+    def reload_runtime_settings(self):
+        """Re-applies colors, HUD style, sleep inhibitor, and Idle TV state after editing Settings live."""
+        self._apply_background_color()
+        self.overlay.apply_config(self.config)
+
+        if self.sleep_inhibitor:
+            if self.config.get("prevent_display_sleep", True):
+                self.sleep_inhibitor.inhibit()
+            else:
+                self.sleep_inhibitor.release()
+
+        if self.config.get("idle_tv_mode", False) and self.config.get("idle_tv_show_weather", True):
+            if self.weather_service is None:
+                self.weather_service = IdleTvWeatherService(self.config)
+            if self.weather_service.latest is None and (
+                self._weather_worker is None or not self._weather_worker.isRunning()
+            ):
+                self._weather_worker = WeatherFetchWorker(self.weather_service, parent=self)
+                self._weather_worker.finished_result.connect(lambda *_: self._sync_idle_tv_state())
+                self._weather_worker.start()
+
+        self._sync_idle_tv_state()
+        if self.current_pil_image is not None or (
+            self.current_raw_pixmap is not None and not self.current_raw_pixmap.isNull()
+        ):
+            active_label = self.img_label2 if self.active_label_idx == 1 else self.img_label1
+            self._render_current_to_label(active_label)
+
+    def open_settings_live(self):
+        from lumina_saver.settings_dialog import SettingsDialog
+
+        was_paused = self.is_paused
+        if not was_paused:
+            self.toggle_pause()
+
+        dlg = SettingsDialog(
+            self.config,
+            indexer=self.indexer,
+            parent=self,
+            launched_from_player=True,
+        )
+        dlg.exec()
+
+        if self.multi_controller and len(self.multi_controller.players) > 1:
+            for p in self.multi_controller.players:
+                if hasattr(p, "reload_runtime_settings"):
+                    p.reload_runtime_settings()
+        else:
+            self.reload_runtime_settings()
+
+        if not was_paused and self.is_paused:
+            self.toggle_pause()
 
     def open_current_file_location(self):
         if not self.current_media:
@@ -472,39 +741,72 @@ class PlayerWindow(QMainWindow):
                 return
 
         key = event.key()
+        only_esc = bool(self.config.get("only_escape_exits", False))
 
-        if key in (Qt.Key_Escape, Qt.Key_Q):
+        if key == Qt.Key.Key_Escape:
             self.close()
-        elif key == Qt.Key_Space:
+        elif key == Qt.Key.Key_Q and not only_esc:
+            self.close()
+        elif key == Qt.Key.Key_S:
+            self.open_settings_live()
+        elif key == Qt.Key.Key_Space:
             self.toggle_pause()
-        elif key in (Qt.Key_Right, Qt.Key_N):
-            self.next_media()
-        elif key in (Qt.Key_Left, Qt.Key_P):
-            self.previous_media()
-        elif key == Qt.Key_Up:
+        elif key in (Qt.Key.Key_Right, Qt.Key.Key_N):
+            self.next_media(manual=True)
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_P):
+            self.previous_media(manual=True)
+        elif key == Qt.Key.Key_Up:
             self.skip_folder()
-        elif key == Qt.Key_Down:
+        elif key == Qt.Key.Key_Down:
             for _ in range(10):
-                self.indexer.get_next_media()
-            self.next_media()
-        elif key == Qt.Key_O:
-            self.overlay.cycle_overlay_mode()
-        elif key == Qt.Key_F:
+                self.indexer.get_next_media(**self._filter_kwargs())
+            self.next_media(manual=True)
+        elif key == Qt.Key.Key_O:
+            mode = self.overlay.cycle_overlay_mode()
+            self.overlay.show_temporary_message(f"HUD: {mode.capitalize()}")
+        elif key == Qt.Key.Key_F:
+            shown = self.overlay.toggle_filename()
+            self.overlay.show_temporary_message("Filename: On" if shown else "Filename: Off")
+        elif key == Qt.Key.Key_M:
+            shown = self.overlay.toggle_metadata()
+            self.overlay.show_temporary_message("Metadata: On" if shown else "Metadata: Off")
+        elif key == Qt.Key.Key_T:
+            cmode = self.overlay.cycle_clock_mode()
+            self.overlay.show_temporary_message(f"Clock: {cmode.capitalize()}")
+        elif key == Qt.Key.Key_R:
+            self.toggle_display_order()
+        elif key == Qt.Key.Key_E:
             self.open_current_file_location()
         else:
             super().keyPressEvent(event)
 
+    def mousePressEvent(self, event):
+        if not self.is_screensaver and bool(self.config.get("browse_with_mouse", False)):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.next_media(manual=True)
+                return
+            elif event.button() == Qt.MouseButton.RightButton:
+                self.previous_media(manual=True)
+                return
+        super().mousePressEvent(event)
+
     def mouseMoveEvent(self, event):
         if self.is_screensaver:
-            if self.mouse_pos is None:
-                self.mouse_pos = event.globalPosition().toPoint()
-            else:
-                diff = (event.globalPosition().toPoint() - self.mouse_pos).manhattanLength()
-                if diff > 15:  # Sensitive movement threshold
-                    self.close()
+            sens = str(self.config.get("mouse_sensitivity", "medium") or "medium").lower()
+            if sens != "none":
+                thresholds = {"high": 5, "medium": 15, "low": 50}
+                threshold = thresholds.get(sens, 15)
+                if self.mouse_pos is None:
+                    self.mouse_pos = event.globalPosition().toPoint()
+                else:
+                    diff = (event.globalPosition().toPoint() - self.mouse_pos).manhattanLength()
+                    if diff > threshold:
+                        self.close()
         super().mouseMoveEvent(event)
 
     def closeEvent(self, event):
+        self.fade_curtain.cancel_transition()
+        self._idle_hud_timer.stop()
         if self.sleep_inhibitor:
             try:
                 self.sleep_inhibitor.release()
