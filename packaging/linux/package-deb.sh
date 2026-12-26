@@ -56,7 +56,8 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: Ben Hayashi <ben@local>
-Depends: libmpv-dev | libmpv2 | libmpv1, mpv, libegl1, libgl1, libxkbcommon-x11-0, libpulse0
+Depends: libmpv2 | libmpv1 | libmpv-dev, mpv, libegl1, libgl1, libxkbcommon-x11-0, libpulse0,
+ libxcb-cursor0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-render-util0, libxcb-xkb1
 Description: Modern photo and video screensaver & slideshow viewer
  LuminaSaver is a high-performance, cross-platform photo and video screensaver
  and slideshow player built to handle massive media collections (60,000+ files)
